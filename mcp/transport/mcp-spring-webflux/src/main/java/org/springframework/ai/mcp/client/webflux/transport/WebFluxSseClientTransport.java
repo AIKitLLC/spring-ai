@@ -7,9 +7,9 @@ package org.springframework.ai.mcp.client.webflux.transport;
 
 import java.io.IOException;
 import java.net.URI;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import io.modelcontextprotocol.client.transport.DefaultSseMessageEndpointValidator;
@@ -31,10 +31,8 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
-import reactor.core.publisher.SynchronousSink;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.retry.Retry;
-import reactor.util.retry.Retry.RetrySignal;
 
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
@@ -100,6 +98,12 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 	 */
 	private static final String DEFAULT_SSE_ENDPOINT = "/sse";
 
+	private static final long DEFAULT_MAX_RETRY_ATTEMPTS = 5L;
+
+	private static final Duration DEFAULT_MIN_BACKOFF = Duration.ofMillis(200);
+
+	private static final Duration DEFAULT_MAX_BACKOFF = Duration.ofSeconds(10);
+
 	/**
 	 * Type reference for parsing SSE events containing string data.
 	 */
@@ -152,6 +156,12 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 	 */
 	private final SseMessageEndpointValidator messageEndpointValidator;
 
+	private final long maxRetryAttempts;
+
+	private final Duration minBackoff;
+
+	private final Duration maxBackoff;
+
 	/**
 	 * Constructs a new SseClientTransport with the specified WebClient builder and
 	 * ObjectMapper. Initializes both inbound and outbound message processing pipelines.
@@ -189,15 +199,30 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 	 */
 	public WebFluxSseClientTransport(WebClient.Builder webClientBuilder, McpJsonMapper jsonMapper, String sseEndpoint,
 			SseMessageEndpointValidator messageEndpointValidator) {
+		this(webClientBuilder, jsonMapper, sseEndpoint, messageEndpointValidator, DEFAULT_MAX_RETRY_ATTEMPTS,
+				DEFAULT_MIN_BACKOFF, DEFAULT_MAX_BACKOFF);
+	}
+
+	private WebFluxSseClientTransport(WebClient.Builder webClientBuilder, McpJsonMapper jsonMapper, String sseEndpoint,
+			SseMessageEndpointValidator messageEndpointValidator, long maxRetryAttempts, Duration minBackoff,
+			Duration maxBackoff) {
 		Assert.notNull(jsonMapper, "jsonMapper must not be null");
 		Assert.notNull(webClientBuilder, "WebClient.Builder must not be null");
 		Assert.notNull(messageEndpointValidator, "messageEndpointValidator must not be null");
 		Assert.hasText(sseEndpoint, "SSE endpoint must not be null or empty");
+		Assert.isTrue(maxRetryAttempts >= 0, "maxRetryAttempts must not be negative");
+		Assert.notNull(minBackoff, "minBackoff must not be null");
+		Assert.notNull(maxBackoff, "maxBackoff must not be null");
+		Assert.isTrue(!minBackoff.isNegative(), "minBackoff must not be negative");
+		Assert.isTrue(maxBackoff.compareTo(minBackoff) >= 0, "maxBackoff must be >= minBackoff");
 
 		this.jsonMapper = jsonMapper;
 		this.webClient = webClientBuilder.build();
 		this.sseEndpoint = sseEndpoint;
 		this.messageEndpointValidator = messageEndpointValidator;
+		this.maxRetryAttempts = maxRetryAttempts;
+		this.minBackoff = minBackoff;
+		this.maxBackoff = maxBackoff;
 	}
 
 	@Override
@@ -266,7 +291,12 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 				}
 				s.complete();
 			}
-		}).transform(handler)).subscribe();
+		}).transform(handler)).subscribe(null, error -> {
+			this.messageEndpointSink.tryEmitError(error);
+			if (!this.isClosing && logger.isErrorEnabled()) {
+				logger.error("SSE inbound stream terminated: " + error.getMessage());
+			}
+		});
 
 		// The connection is established once the server sends the endpoint event
 		return this.messageEndpointSink.asMono().then();
@@ -335,29 +365,35 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 				this.sseUri.set(exchange.request().getURI());
 				return exchange.bodyToFlux(SSE_TYPE);
 			})
-			.retryWhen(Retry.from(retrySignal -> retrySignal.handle(this.inboundRetryHandler)));
+			.retryWhen(createRetrySpec());
 	} // @formatter:on
 
-	/**
-	 * Retry handler for the inbound SSE stream. Implements the retry logic for handling
-	 * connection failures and other errors.
-	 */
-	private BiConsumer<RetrySignal, SynchronousSink<Object>> inboundRetryHandler = (retrySpec, sink) -> {
-		if (this.isClosing) {
-			logger.debug("SSE connection closed during shutdown");
-			sink.error(retrySpec.failure());
-			return;
-		}
-		if (retrySpec.failure() instanceof IOException) {
-			logger.debug("Retrying SSE connection after IO error");
-			sink.next(retrySpec);
-			return;
-		}
-		if (logger.isErrorEnabled()) {
-			logger.error("Fatal SSE error, not retrying: " + retrySpec.failure().getMessage());
-		}
-		sink.error(retrySpec.failure());
-	};
+	private Retry createRetrySpec() {
+		return Retry.backoff(this.maxRetryAttempts, this.minBackoff).maxBackoff(this.maxBackoff).filter(error -> {
+			if (this.isClosing) {
+				logger.debug("SSE connection closed during shutdown");
+				return false;
+			}
+			if (error instanceof IOException) {
+				return true;
+			}
+			if (logger.isErrorEnabled()) {
+				logger.error("Fatal SSE error, not retrying: " + error.getMessage());
+			}
+			return false;
+		}).doBeforeRetry(retrySignal -> {
+			if (logger.isWarnEnabled()) {
+				logger.warn(String.format("Retrying SSE connection after IO error (attempt %d/%d): %s",
+						retrySignal.totalRetries() + 1, this.maxRetryAttempts, retrySignal.failure().getMessage()));
+			}
+		}).onRetryExhaustedThrow((spec, retrySignal) -> {
+			if (logger.isErrorEnabled()) {
+				logger.error(String.format("Exhausted %d SSE reconnect attempts after IO error: %s",
+						this.maxRetryAttempts, retrySignal.failure().getMessage()));
+			}
+			return retrySignal.failure();
+		});
+	}
 
 	/**
 	 * Implements graceful shutdown of the transport. Cleans up all resources including
@@ -423,6 +459,12 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 
 		private SseMessageEndpointValidator messageEndpointValidator = new DefaultSseMessageEndpointValidator();
 
+		private long maxRetryAttempts = DEFAULT_MAX_RETRY_ATTEMPTS;
+
+		private Duration minBackoff = DEFAULT_MIN_BACKOFF;
+
+		private Duration maxBackoff = DEFAULT_MAX_BACKOFF;
+
 		/**
 		 * Creates a new builder with the specified WebClient.Builder.
 		 * @param webClientBuilder the WebClient.Builder to use
@@ -467,13 +509,41 @@ public class WebFluxSseClientTransport implements McpClientTransport {
 		}
 
 		/**
+		 * Sets the maximum number of SSE reconnect attempts after an {@link IOException}.
+		 * @param maxRetryAttempts maximum retry attempts ({@code >= 0})
+		 * @return this builder
+		 */
+		public Builder maxRetryAttempts(long maxRetryAttempts) {
+			Assert.isTrue(maxRetryAttempts >= 0, "maxRetryAttempts must not be negative");
+			this.maxRetryAttempts = maxRetryAttempts;
+			return this;
+		}
+
+		/**
+		 * Sets the exponential backoff range for SSE reconnect attempts after an
+		 * {@link IOException}.
+		 * @param minBackoff initial backoff delay
+		 * @param maxBackoff maximum backoff delay ({@code >= minBackoff})
+		 * @return this builder
+		 */
+		public Builder retryBackoff(Duration minBackoff, Duration maxBackoff) {
+			Assert.notNull(minBackoff, "minBackoff must not be null");
+			Assert.notNull(maxBackoff, "maxBackoff must not be null");
+			Assert.isTrue(!minBackoff.isNegative(), "minBackoff must not be negative");
+			Assert.isTrue(maxBackoff.compareTo(minBackoff) >= 0, "maxBackoff must be >= minBackoff");
+			this.minBackoff = minBackoff;
+			this.maxBackoff = maxBackoff;
+			return this;
+		}
+
+		/**
 		 * Builds a new {@link WebFluxSseClientTransport} instance.
 		 * @return a new transport instance
 		 */
 		public WebFluxSseClientTransport build() {
 			return new WebFluxSseClientTransport(this.webClientBuilder,
 					this.jsonMapper == null ? McpJsonDefaults.getMapper() : this.jsonMapper, this.sseEndpoint,
-					this.messageEndpointValidator);
+					this.messageEndpointValidator, this.maxRetryAttempts, this.minBackoff, this.maxBackoff);
 		}
 
 	}
