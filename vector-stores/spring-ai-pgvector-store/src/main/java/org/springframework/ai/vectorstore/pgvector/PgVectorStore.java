@@ -5,10 +5,12 @@
 
 package org.springframework.ai.vectorstore.pgvector;
 
+import java.sql.Array;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -39,6 +41,7 @@ import org.springframework.beans.factory.InitializingBean;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.SqlTypeValue;
 import org.springframework.jdbc.core.StatementCreatorUtils;
@@ -194,7 +197,7 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 	// content column, %2$s the metadata column, %3$s the embedding column, %4$s the
 	// fully-qualified table name. Kept in one place so the two write paths cannot drift.
 	private static final String UPSERT_SQL = "INSERT INTO %4$s (id, %1$s, %2$s, %3$s) VALUES (?, ?, ?::jsonb, ?) "
-			+ "ON CONFLICT (id) DO UPDATE SET %1$s = ? , %2$s = ?::jsonb , %3$s = ? ";
+			+ "ON CONFLICT (id) DO UPDATE SET %1$s = EXCLUDED.%1$s, %2$s = EXCLUDED.%2$s, %3$s = EXCLUDED.%3$s";
 
 	public final FilterExpressionConverter filterExpressionConverter;
 
@@ -253,7 +256,7 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 		this.contentFieldName = validateFieldName(builder.contentFieldName, "Content");
 		this.metadataFieldName = validateFieldName(builder.metadataFieldName, "Metadata");
 		this.embeddingFieldName = validateFieldName(builder.embeddingFieldName, "Embedding");
-		this.documentRowMapper = new DocumentRowMapper(this.jsonMapper, this.contentFieldName, this.metadataFieldName);
+		this.documentRowMapper = new DocumentRowMapper(this.jsonMapper);
 		this.filterExpressionConverter = new PgVectorFilterExpressionConverter(this.metadataFieldName);
 
 		String vectorTable = builder.vectorTableName;
@@ -302,7 +305,11 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 				this.batchingStrategy);
 
 		List<List<Document>> batchedDocuments = batchDocuments(documents);
-		batchedDocuments.forEach(batchDocument -> insertOrUpdateBatch(batchDocument, documents, embeddings));
+		int batchOffset = 0;
+		for (List<Document> batchDocument : batchedDocuments) {
+			insertOrUpdateBatch(batchDocument, embeddings, batchOffset);
+			batchOffset += batchDocument.size();
+		}
 	}
 
 	private List<List<Document>> batchDocuments(List<Document> documents) {
@@ -313,7 +320,7 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 		return batches;
 	}
 
-	private void insertOrUpdateBatch(List<Document> batch, List<Document> documents, List<float[]> embeddings) {
+	private void insertOrUpdateBatch(List<Document> batch, List<float[]> embeddings, int batchOffset) {
 		String sql = UPSERT_SQL.formatted(this.contentFieldName, this.metadataFieldName, this.embeddingFieldName,
 				getFullyQualifiedTableName());
 
@@ -326,16 +333,13 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 				var id = convertIdToPgType(document.getId());
 				var content = document.getText();
 				var json = toJson(document.getMetadata());
-				var embedding = embeddings.get(documents.indexOf(document));
+				var embedding = embeddings.get(batchOffset + i);
 				var pGvector = new PGvector(embedding);
 
 				StatementCreatorUtils.setParameterValue(ps, 1, SqlTypeValue.TYPE_UNKNOWN, id);
 				StatementCreatorUtils.setParameterValue(ps, 2, SqlTypeValue.TYPE_UNKNOWN, content);
 				StatementCreatorUtils.setParameterValue(ps, 3, SqlTypeValue.TYPE_UNKNOWN, json);
 				StatementCreatorUtils.setParameterValue(ps, 4, SqlTypeValue.TYPE_UNKNOWN, pGvector);
-				StatementCreatorUtils.setParameterValue(ps, 5, SqlTypeValue.TYPE_UNKNOWN, content);
-				StatementCreatorUtils.setParameterValue(ps, 6, SqlTypeValue.TYPE_UNKNOWN, json);
-				StatementCreatorUtils.setParameterValue(ps, 7, SqlTypeValue.TYPE_UNKNOWN, pGvector);
 			}
 
 			@Override
@@ -396,9 +400,6 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 				StatementCreatorUtils.setParameterValue(ps, 2, SqlTypeValue.TYPE_UNKNOWN, content);
 				StatementCreatorUtils.setParameterValue(ps, 3, SqlTypeValue.TYPE_UNKNOWN, json);
 				StatementCreatorUtils.setParameterValue(ps, 4, SqlTypeValue.TYPE_UNKNOWN, pGvector);
-				StatementCreatorUtils.setParameterValue(ps, 5, SqlTypeValue.TYPE_UNKNOWN, content);
-				StatementCreatorUtils.setParameterValue(ps, 6, SqlTypeValue.TYPE_UNKNOWN, json);
-				StatementCreatorUtils.setParameterValue(ps, 7, SqlTypeValue.TYPE_UNKNOWN, pGvector);
 			}
 
 			@Override
@@ -421,23 +422,39 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 		};
 	}
 
+	private String pgArrayTypeName() {
+		return switch (getIdType()) {
+			case UUID -> "uuid";
+			case TEXT -> "text";
+			case INTEGER, SERIAL -> "int4";
+			case BIGSERIAL -> "int8";
+		};
+	}
+
 	@Override
 	public void doDelete(List<String> idList) {
-		String sql = "DELETE FROM " + getFullyQualifiedTableName() + " WHERE id = ?";
-
-		this.jdbcTemplate.batchUpdate(sql, new BatchPreparedStatementSetter() {
-
-			@Override
-			public void setValues(PreparedStatement ps, int i) throws SQLException {
-				var id = idList.get(i);
-				StatementCreatorUtils.setParameterValue(ps, 1, SqlTypeValue.TYPE_UNKNOWN, convertIdToPgType(id));
+		if (idList == null || idList.isEmpty()) {
+			return;
+		}
+		String sql = "DELETE FROM " + getFullyQualifiedTableName() + " WHERE id = ANY(?)";
+		String arrayType = pgArrayTypeName();
+		for (int from = 0; from < idList.size(); from += this.maxDocumentBatchSize) {
+			List<String> batch = idList.subList(from, Math.min(from + this.maxDocumentBatchSize, idList.size()));
+			Object[] convertedIds = new Object[batch.size()];
+			for (int i = 0; i < batch.size(); i++) {
+				convertedIds[i] = convertIdToPgType(batch.get(i));
 			}
-
-			@Override
-			public int getBatchSize() {
-				return idList.size();
-			}
-		});
+			this.jdbcTemplate.execute(sql, (PreparedStatementCallback<Integer>) ps -> {
+				Array idArray = ps.getConnection().createArrayOf(arrayType, convertedIds);
+				try {
+					ps.setArray(1, idArray);
+					return ps.executeUpdate();
+				}
+				finally {
+					idArray.free();
+				}
+			});
+		}
 	}
 
 	@Override
@@ -484,10 +501,19 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 
 		double distance = 1 - request.getSimilarityThreshold();
 
-		return this.jdbcTemplate.query(
-				String.format(this.getDistanceType().similaritySearchSqlTemplate, this.embeddingFieldName,
-						getFullyQualifiedTableName(), jsonPathFilter),
-				this.documentRowMapper, queryEmbedding, queryEmbedding, distance, request.getTopK());
+		return this.jdbcTemplate.query(similaritySearchSql(jsonPathFilter), this.documentRowMapper, queryEmbedding,
+				queryEmbedding, distance, request.getTopK());
+	}
+
+	private String similaritySearchSql(String jsonPathFilter) {
+		String distanceExpression = switch (this.getDistanceType()) {
+			case EUCLIDEAN_DISTANCE -> this.embeddingFieldName + " <-> ?";
+			case NEGATIVE_INNER_PRODUCT -> "(1 + (" + this.embeddingFieldName + " <#> ?))";
+			case COSINE_DISTANCE -> this.embeddingFieldName + " <=> ?";
+		};
+		return "SELECT id, " + this.contentFieldName + ", " + this.metadataFieldName + ", " + distanceExpression
+				+ " AS distance FROM " + getFullyQualifiedTableName() + " WHERE " + distanceExpression + " < ?"
+				+ (jsonPathFilter.isEmpty() ? " " : jsonPathFilter) + "ORDER BY distance LIMIT ? ";
 	}
 
 	public List<Double> embeddingDistance(String query) {
@@ -784,28 +810,20 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 
 	private static class DocumentRowMapper implements RowMapper<Document> {
 
-		private static final String COLUMN_ID = "id";
-
 		private static final String COLUMN_DISTANCE = "distance";
 
 		private final JsonMapper jsonMapper;
 
-		private final String contentFieldName;
-
-		private final String metadataFieldName;
-
-		DocumentRowMapper(JsonMapper jsonMapper, String contentFieldName, String metadataFieldName) {
+		DocumentRowMapper(JsonMapper jsonMapper) {
 			this.jsonMapper = jsonMapper;
-			this.contentFieldName = contentFieldName;
-			this.metadataFieldName = metadataFieldName;
 		}
 
 		@Override
 		public Document mapRow(ResultSet rs, int rowNum) throws SQLException {
-			String id = rs.getString(COLUMN_ID);
-			String content = rs.getString(this.contentFieldName);
-			PGobject pgMetadata = rs.getObject(this.metadataFieldName, PGobject.class);
-			Float distance = rs.getFloat(COLUMN_DISTANCE);
+			String id = rs.getString(1);
+			String content = rs.getString(2);
+			PGobject pgMetadata = rs.getObject(3, PGobject.class);
+			Float distance = rs.getFloat(4);
 
 			Map<String, Object> metadata = toMap(pgMetadata);
 			if (metadata.containsKey(DocumentMetadata.DISTANCE.value())) {
@@ -826,9 +844,12 @@ public class PgVectorStore extends AbstractObservationVectorStore implements Ini
 		}
 
 		private Map<String, Object> toMap(PGobject pgObject) {
-
+			if (pgObject == null || pgObject.getValue() == null) {
+				return new HashMap<>();
+			}
 			String source = pgObject.getValue();
-			return (Map<String, Object>) this.jsonMapper.readValue(source, Map.class);
+			Map<String, Object> map = (Map<String, Object>) this.jsonMapper.readValue(source, Map.class);
+			return (map != null) ? map : new HashMap<>();
 		}
 
 	}
