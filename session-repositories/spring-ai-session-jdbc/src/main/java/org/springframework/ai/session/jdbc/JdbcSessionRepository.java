@@ -5,6 +5,7 @@
 
 package org.springframework.ai.session.jdbc;
 
+import java.sql.Array;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -40,6 +41,7 @@ import org.springframework.ai.session.compaction.CompactionBoundary;
 import org.springframework.ai.session.support.SessionEventCodec;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -108,6 +110,9 @@ public final class JdbcSessionRepository implements SessionRepository {
 	// Events are removed by the ON DELETE CASCADE foreign key.
 	private static final String DELETE_EXPIRED_SESSION =
 		"DELETE FROM AI_SESSION WHERE id = ? AND expires_at IS NOT NULL AND expires_at < ?";
+
+	private static final String DELETE_EXPIRED_SESSIONS_PG =
+		"DELETE FROM AI_SESSION WHERE id = ANY(?) AND expires_at IS NOT NULL AND expires_at < ?";
 
 	private static final String DECREMENT_EVENT_VERSION =
 		"UPDATE AI_SESSION SET event_version = event_version - 1 WHERE id = ?";
@@ -233,11 +238,15 @@ public final class JdbcSessionRepository implements SessionRepository {
 	}
 
 	private void insertIndexRows(Session session) {
+		List<Object[]> rows = new ArrayList<>(this.indexedAttributes.size());
 		for (String name : this.indexedAttributes) {
 			Object value = session.metadata().get(name);
 			if (value != null) {
-				this.jdbcTemplate.update(INSERT_SESSION_INDEX, session.id(), name, indexValue(String.valueOf(value)));
+				rows.add(new Object[] { session.id(), name, indexValue(String.valueOf(value)) });
 			}
+		}
+		if (!rows.isEmpty()) {
+			this.jdbcTemplate.batchUpdate(INSERT_SESSION_INDEX, rows);
 		}
 	}
 
@@ -277,10 +286,38 @@ public final class JdbcSessionRepository implements SessionRepository {
 		// that finds its rows through the expires_at index locks the index entry before
 		// the session row, the reverse of save(), and the two deadlock on MySQL and SQL
 		// Server. Found by id, the row is locked first, as in every other write.
-		LocalDateTime cutoff = toUtc(before);
+		LocalDateTime cutoff = Objects.requireNonNull(toUtc(before));
+		List<String> expiredIds = this.jdbcTemplate.queryForList(SELECT_EXPIRED_SESSION_IDS, String.class, cutoff);
+		if (expiredIds.isEmpty()) {
+			return 0;
+		}
+		if (this.dialect instanceof PostgresJdbcSessionRepositoryDialect) {
+			return deleteExpiredSessionsByArray(expiredIds, cutoff);
+		}
 		int deleted = 0;
-		for (String id : this.jdbcTemplate.queryForList(SELECT_EXPIRED_SESSION_IDS, String.class, cutoff)) {
+		for (String id : expiredIds) {
 			deleted += this.jdbcTemplate.update(DELETE_EXPIRED_SESSION, id, cutoff);
+		}
+		return deleted;
+	}
+
+	private int deleteExpiredSessionsByArray(List<String> expiredIds, LocalDateTime cutoff) {
+		int deleted = 0;
+		for (List<String> chunk : chunks(expiredIds)) {
+			String[] ids = chunk.toArray(String[]::new);
+			Integer count = this.jdbcTemplate.execute(DELETE_EXPIRED_SESSIONS_PG,
+					(PreparedStatementCallback<Integer>) ps -> {
+						Array idArray = ps.getConnection().createArrayOf("varchar", ids);
+						try {
+							ps.setArray(1, idArray);
+							ps.setObject(2, cutoff);
+							return ps.executeUpdate();
+						}
+						finally {
+							idArray.free();
+						}
+					});
+			deleted += (count != null) ? count : 0;
 		}
 		return deleted;
 	}

@@ -5,7 +5,12 @@
 
 package org.springframework.ai.session.jdbc;
 
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -17,6 +22,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -42,6 +48,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
@@ -50,6 +57,14 @@ import org.springframework.test.context.jdbc.Sql.ExecutionPhase;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests for {@link JdbcSessionRepository} backed by an in-process H2 database.
@@ -431,6 +446,92 @@ class JdbcSessionRepositoryTests {
 
 		assertThat(this.repository.findById(expired.id())).isNull();
 		assertThat(this.repository.findById(extended.id())).isNotNull();
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void saveBatchesIndexedAttributesAndSkipsEmptyIndexBatch() {
+		JdbcTemplate spy = Mockito.spy(this.jdbcTemplate);
+		JdbcSessionRepository repository = JdbcSessionRepository.builder()
+			.jdbcTemplate(spy)
+			.dialect(new H2JdbcSessionRepositoryDialect())
+			.indexedAttributes(Set.of("tenant", "region"))
+			.build();
+
+		Session session = Session.builder()
+			.id(UUID.randomUUID().toString())
+			.metadata(Map.of(SessionAttributes.PRINCIPAL_NAME, "alice", "tenant", "acme", "region", "us-west"))
+			.build();
+		repository.save(session);
+
+		ArgumentCaptor<List<Object[]>> batchArgsCaptor = ArgumentCaptor.forClass(List.class);
+		verify(spy).batchUpdate(eq("INSERT INTO AI_SESSION_INDEX (session_id, attr_name, attr_value) VALUES (?, ?, ?)"),
+				batchArgsCaptor.capture());
+		verify(spy, never()).update(
+				eq("INSERT INTO AI_SESSION_INDEX (session_id, attr_name, attr_value) VALUES (?, ?, ?)"), any(), any(),
+				any());
+		assertThat(batchArgsCaptor.getValue()).hasSize(3)
+			.extracting(row -> (String) row[1])
+			.containsExactlyInAnyOrder(SessionAttributes.PRINCIPAL_NAME, "tenant", "region");
+		assertThat(repository.findByMetadata("tenant", "acme")).extracting(Session::id).containsExactly(session.id());
+		assertThat(repository.findByMetadata("region", "us-west")).extracting(Session::id)
+			.containsExactly(session.id());
+
+		Mockito.clearInvocations(spy);
+		repository.save(Session.builder().id(UUID.randomUUID().toString()).metadata(Map.of()).build());
+		verify(spy, never()).batchUpdate(
+				eq("INSERT INTO AI_SESSION_INDEX (session_id, attr_name, attr_value) VALUES (?, ?, ?)"),
+				any(List.class));
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void deleteExpiredSessionsUsesChunkedArrayOnPostgresDialect() throws Exception {
+		JdbcTemplate jdbc = mock(JdbcTemplate.class);
+		when(jdbc.getDataSource()).thenReturn(this.dataSource);
+		JdbcSessionRepository repository = JdbcSessionRepository.builder()
+			.jdbcTemplate(jdbc)
+			.dialect(new PostgresJdbcSessionRepositoryDialect())
+			.build();
+		Instant cutoff = Instant.parse("2026-01-01T00:00:00Z");
+
+		when(jdbc.queryForList(anyString(), eq(String.class), any(LocalDateTime.class))).thenReturn(List.of());
+		assertThat(repository.deleteExpiredSessions(cutoff)).isZero();
+		verify(jdbc, never()).execute(anyString(), any(PreparedStatementCallback.class));
+
+		List<String> expiredIds = new ArrayList<>();
+		for (int i = 0; i < JdbcSessionRepository.MAX_IN_LIST_SIZE + 2; i++) {
+			expiredIds.add("s-" + i);
+		}
+		when(jdbc.queryForList(anyString(), eq(String.class), any(LocalDateTime.class))).thenReturn(expiredIds);
+
+		Array firstArray = mock(Array.class);
+		Array secondArray = mock(Array.class);
+		Connection connection = mock(Connection.class);
+		when(connection.createArrayOf(eq("varchar"), any(Object[].class))).thenReturn(firstArray, secondArray);
+		PreparedStatement ps = mock(PreparedStatement.class);
+		when(ps.getConnection()).thenReturn(connection);
+		when(ps.executeUpdate()).thenReturn(JdbcSessionRepository.MAX_IN_LIST_SIZE, 2);
+		when(jdbc.execute(eq("DELETE FROM AI_SESSION WHERE id = ANY(?) AND expires_at IS NOT NULL AND expires_at < ?"),
+				any(PreparedStatementCallback.class)))
+			.thenAnswer(invocation -> {
+				PreparedStatementCallback<Integer> callback = invocation.getArgument(1);
+				return callback.doInPreparedStatement(ps);
+			});
+
+		assertThat(repository.deleteExpiredSessions(cutoff)).isEqualTo(JdbcSessionRepository.MAX_IN_LIST_SIZE + 2);
+
+		ArgumentCaptor<Object[]> arraysCaptor = ArgumentCaptor.forClass(Object[].class);
+		verify(connection, times(2)).createArrayOf(eq("varchar"), arraysCaptor.capture());
+		assertThat(arraysCaptor.getAllValues().get(0)).hasSize(JdbcSessionRepository.MAX_IN_LIST_SIZE);
+		assertThat(arraysCaptor.getAllValues().get(1)).hasSize(2);
+		verify(ps).setArray(1, firstArray);
+		verify(ps).setArray(1, secondArray);
+		verify(ps, times(2)).setObject(2, LocalDateTime.ofInstant(cutoff, ZoneOffset.UTC));
+		verify(firstArray).free();
+		verify(secondArray).free();
+		verify(jdbc, never()).update(
+				eq("DELETE FROM AI_SESSION WHERE id = ? AND expires_at IS NOT NULL AND expires_at < ?"), any(), any());
 	}
 
 	// -------------------------------------------------------------------------

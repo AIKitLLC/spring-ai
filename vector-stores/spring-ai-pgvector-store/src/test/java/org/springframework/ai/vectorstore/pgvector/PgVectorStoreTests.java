@@ -5,14 +5,20 @@
 
 package org.springframework.ai.vectorstore.pgvector;
 
+import java.sql.Array;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
+import com.pgvector.PGvector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
@@ -25,9 +31,12 @@ import org.springframework.ai.vectorstore.EmbeddedDocument;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.FilterExpressionTextParser;
+import org.springframework.ai.vectorstore.pgvector.PgVectorStore.PgDistanceType;
+import org.springframework.ai.vectorstore.pgvector.PgVectorStore.PgIdType;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.jdbc.core.RowMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +52,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.only;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -292,18 +302,26 @@ public class PgVectorStoreTests {
 			.build();
 		store.doSimilaritySearch(SearchRequest.builder().query("hello").topK(5).similarityThresholdAll().build());
 
+		var sqlCaptor = ArgumentCaptor.forClass(String.class);
+		verify(jdbcTemplate).query(sqlCaptor.capture(), rowMapperCaptor.capture(), any(), any(), any(), any());
+		assertThat(sqlCaptor.getValue()).startsWith("SELECT id, body, meta, ")
+			.doesNotContain("SELECT *")
+			.doesNotContain("content")
+			.doesNotContain("metadata");
+
 		var pgMetadata = new PGobject();
 		pgMetadata.setType("json");
 		pgMetadata.setValue("{\"author\": \"jane\"}");
 
 		var resultSet = mock(ResultSet.class);
-		when(resultSet.getString("id")).thenReturn("doc-1");
-		when(resultSet.getString("body")).thenReturn("hello world");
-		when(resultSet.getObject("meta", PGobject.class)).thenReturn(pgMetadata);
-		when(resultSet.getFloat("distance")).thenReturn(0.42f);
+		when(resultSet.getString(1)).thenReturn("doc-1");
+		when(resultSet.getString(2)).thenReturn("hello world");
+		when(resultSet.getObject(3, PGobject.class)).thenReturn(pgMetadata);
+		when(resultSet.getFloat(4)).thenReturn(0.42f);
 
 		Document document = rowMapperCaptor.getValue().mapRow(resultSet, 0);
 
+		assertThat(document.getId()).isEqualTo("doc-1");
 		assertThat(document.getText()).isEqualTo("hello world");
 		assertThat(document.getMetadata()).containsEntry("author", "jane");
 	}
@@ -336,6 +354,183 @@ public class PgVectorStoreTests {
 				}
 				assertThat(batches.get(9).getBatchSize()).as("Last batch should have size 989").isEqualTo(989);
 			});
+	}
+
+	@Test
+	void doAddPairsEmbeddingsPositionallyAcrossBatchesAndWithDuplicates() throws Exception {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		var docA = new Document("dup-id", "same", Map.of("k", "a"));
+		var docB = new Document("other-id", "other", Map.of("k", "b"));
+		var documents = List.of(docA, docA, docB);
+		var emb0 = new float[] { 1.0f, 0.0f, 0.0f };
+		var emb1 = new float[] { 0.0f, 1.0f, 0.0f };
+		var emb2 = new float[] { 0.0f, 0.0f, 1.0f };
+		when(embeddingModel.embed(eq(documents), any(), any())).thenReturn(List.of(emb0, emb1, emb2));
+
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel)
+			.idType(PgIdType.TEXT)
+			.maxDocumentBatchSize(2)
+			.build();
+
+		store.doAdd(documents);
+
+		var sqlCaptor = ArgumentCaptor.forClass(String.class);
+		var setterCaptor = ArgumentCaptor.forClass(BatchPreparedStatementSetter.class);
+		verify(jdbcTemplate, times(2)).batchUpdate(sqlCaptor.capture(), setterCaptor.capture());
+
+		String expectedSql = "INSERT INTO public.vector_store (id, content, metadata, embedding) "
+				+ "VALUES (?, ?, ?::jsonb, ?) "
+				+ "ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, metadata = EXCLUDED.metadata, "
+				+ "embedding = EXCLUDED.embedding";
+		assertThat(sqlCaptor.getAllValues()).containsExactly(expectedSql, expectedSql);
+
+		var ps0 = mock(PreparedStatement.class);
+		setterCaptor.getAllValues().get(0).setValues(ps0, 0);
+		verify(ps0).setString(1, "dup-id");
+		verify(ps0).setString(2, "same");
+		verify(ps0).setString(3, "{\"k\":\"a\"}");
+		verify(ps0).setObject(4, new PGvector(emb0));
+		verify(ps0, never()).setObject(eq(5), any());
+		verify(ps0, never()).setString(eq(5), anyString());
+
+		var ps1 = mock(PreparedStatement.class);
+		setterCaptor.getAllValues().get(0).setValues(ps1, 1);
+		verify(ps1).setString(1, "dup-id");
+		verify(ps1).setString(2, "same");
+		verify(ps1).setString(3, "{\"k\":\"a\"}");
+		verify(ps1).setObject(4, new PGvector(emb1));
+		verify(ps1, never()).setObject(eq(5), any());
+		verify(ps1, never()).setString(eq(5), anyString());
+
+		var ps2 = mock(PreparedStatement.class);
+		setterCaptor.getAllValues().get(1).setValues(ps2, 0);
+		verify(ps2).setString(1, "other-id");
+		verify(ps2).setString(2, "other");
+		verify(ps2).setString(3, "{\"k\":\"b\"}");
+		verify(ps2).setObject(4, new PGvector(emb2));
+		verify(ps2, never()).setObject(eq(5), any());
+		verify(ps2, never()).setString(eq(5), anyString());
+	}
+
+	@Test
+	void doUpsertUsesExcludedColumnsAndFourBindParameters() throws Exception {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel).idType(PgIdType.TEXT).dimensions(3).build();
+		var embedding = new float[] { 0.25f, 0.5f, 0.75f };
+
+		store.doUpsert(List.of(new EmbeddedDocument(new Document("doc-1", "hello", Map.of("k", "v")), embedding)));
+
+		var sqlCaptor = ArgumentCaptor.forClass(String.class);
+		var setterCaptor = ArgumentCaptor.forClass(BatchPreparedStatementSetter.class);
+		verify(jdbcTemplate).batchUpdate(sqlCaptor.capture(), setterCaptor.capture());
+		assertThat(sqlCaptor.getValue())
+			.contains("ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, metadata = EXCLUDED.metadata, "
+					+ "embedding = EXCLUDED.embedding")
+			.doesNotContain("= ?::jsonb ,");
+
+		var ps = mock(PreparedStatement.class);
+		setterCaptor.getValue().setValues(ps, 0);
+		verify(ps).setString(1, "doc-1");
+		verify(ps).setString(2, "hello");
+		verify(ps).setString(3, "{\"k\":\"v\"}");
+		verify(ps).setObject(4, new PGvector(embedding));
+		verify(ps, never()).setObject(eq(5), any());
+		verify(ps, never()).setObject(eq(6), any());
+		verify(ps, never()).setObject(eq(7), any());
+		verify(ps, never()).setString(eq(5), anyString());
+		verify(ps, never()).setString(eq(6), anyString());
+		verify(ps, never()).setString(eq(7), anyString());
+	}
+
+	@ParameterizedTest
+	@EnumSource(PgDistanceType.class)
+	void similaritySearchSelectsExplicitColumnsAndPreservesLegacyTemplate(PgDistanceType distanceType) {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		when(embeddingModel.embed(anyString())).thenReturn(new float[] { 0.1f, 0.2f, 0.3f });
+		when(jdbcTemplate.query(anyString(), ArgumentMatchers.<RowMapper<Document>>any(), any(), any(), any(), any()))
+			.thenReturn(List.of());
+
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel).distanceType(distanceType).build();
+		store.doSimilaritySearch(SearchRequest.builder().query("hello").topK(5).similarityThresholdAll().build());
+
+		var sqlCaptor = ArgumentCaptor.forClass(String.class);
+		verify(jdbcTemplate).query(sqlCaptor.capture(), ArgumentMatchers.<RowMapper<Document>>any(), any(), any(),
+				any(), any());
+		assertThat(sqlCaptor.getValue()).startsWith("SELECT id, content, metadata, ")
+			.contains(" AS distance FROM public.vector_store WHERE ")
+			.contains(distanceType.operator)
+			.doesNotContain("SELECT *");
+		assertThat(String.format(distanceType.similaritySearchSqlTemplate, "embedding", "public.vector_store", ""))
+			.startsWith("SELECT *, ");
+	}
+
+	@ParameterizedTest
+	@EnumSource(PgIdType.class)
+	@SuppressWarnings("unchecked")
+	void doDeleteUsesChunkedPgArrayForAllIdTypes(PgIdType idType) throws Exception {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel).idType(idType).maxDocumentBatchSize(2).build();
+
+		List<String> ids = switch (idType) {
+			case UUID -> List.of("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002",
+					"00000000-0000-0000-0000-000000000003");
+			case TEXT -> List.of("id-1", "id-2", "id-3");
+			case INTEGER, SERIAL, BIGSERIAL -> List.of("1", "2", "3");
+		};
+		String expectedPgType = switch (idType) {
+			case UUID -> "uuid";
+			case TEXT -> "text";
+			case INTEGER, SERIAL -> "int4";
+			case BIGSERIAL -> "int8";
+		};
+		Object[] expectedFirstBatch = switch (idType) {
+			case UUID -> new Object[] { UUID.fromString(ids.get(0)), UUID.fromString(ids.get(1)) };
+			case TEXT -> new Object[] { "id-1", "id-2" };
+			case INTEGER, SERIAL -> new Object[] { 1, 2 };
+			case BIGSERIAL -> new Object[] { 1L, 2L };
+		};
+
+		var firstArray = mock(Array.class);
+		var secondArray = mock(Array.class);
+		var connection = mock(Connection.class);
+		when(connection.createArrayOf(eq(expectedPgType), any(Object[].class))).thenReturn(firstArray, secondArray);
+		var ps = mock(PreparedStatement.class);
+		when(ps.getConnection()).thenReturn(connection);
+		when(ps.executeUpdate()).thenReturn(2, 1);
+		when(jdbcTemplate.execute(eq("DELETE FROM public.vector_store WHERE id = ANY(?)"),
+				any(PreparedStatementCallback.class)))
+			.thenAnswer(invocation -> {
+				PreparedStatementCallback<Integer> callback = invocation.getArgument(1);
+				return callback.doInPreparedStatement(ps);
+			});
+
+		store.doDelete(ids);
+
+		var arrayArgsCaptor = ArgumentCaptor.forClass(Object[].class);
+		verify(connection, times(2)).createArrayOf(eq(expectedPgType), arrayArgsCaptor.capture());
+		assertThat(arrayArgsCaptor.getAllValues().get(0)).containsExactly(expectedFirstBatch);
+		assertThat(arrayArgsCaptor.getAllValues().get(1)).hasSize(1);
+		verify(ps).setArray(1, firstArray);
+		verify(ps).setArray(1, secondArray);
+		verify(ps, times(2)).executeUpdate();
+		verify(firstArray).free();
+		verify(secondArray).free();
+	}
+
+	@Test
+	void doDeleteSkipsNullAndEmptyIdLists() {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel).build();
+
+		store.doDelete((List<String>) null);
+		store.doDelete(List.of());
+
+		verifyNoInteractions(jdbcTemplate);
 	}
 
 	@Test
@@ -431,10 +626,10 @@ public class PgVectorStoreTests {
 		pgMetadata.setValue("{\"distance\": \"12.5 miles from depot\"}");
 
 		var resultSet = mock(ResultSet.class);
-		when(resultSet.getString("id")).thenReturn("doc-1");
-		when(resultSet.getString("content")).thenReturn("hello world");
-		when(resultSet.getObject("metadata", PGobject.class)).thenReturn(pgMetadata);
-		when(resultSet.getFloat("distance")).thenReturn(0.42f);
+		when(resultSet.getString(1)).thenReturn("doc-1");
+		when(resultSet.getString(2)).thenReturn("hello world");
+		when(resultSet.getObject(3, PGobject.class)).thenReturn(pgMetadata);
+		when(resultSet.getFloat(4)).thenReturn(0.42f);
 
 		Document document = rowMapperCaptor.getValue().mapRow(resultSet, 0);
 
@@ -459,14 +654,48 @@ public class PgVectorStoreTests {
 		pgMetadata.setValue("{\"author\": \"jane\"}");
 
 		var resultSet = mock(ResultSet.class);
-		when(resultSet.getString("id")).thenReturn("doc-1");
-		when(resultSet.getString("content")).thenReturn("hello world");
-		when(resultSet.getObject("metadata", PGobject.class)).thenReturn(pgMetadata);
-		when(resultSet.getFloat("distance")).thenReturn(0.42f);
+		when(resultSet.getString(1)).thenReturn("doc-1");
+		when(resultSet.getString(2)).thenReturn("hello world");
+		when(resultSet.getObject(3, PGobject.class)).thenReturn(pgMetadata);
+		when(resultSet.getFloat(4)).thenReturn(0.42f);
 
 		Document document = rowMapperCaptor.getValue().mapRow(resultSet, 0);
 
 		assertThat(document.getMetadata()).containsEntry(DocumentMetadata.DISTANCE.value(), 0.42f);
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void rowMapperHandlesNullMetadata() throws Exception {
+		var jdbcTemplate = mock(JdbcTemplate.class);
+		var embeddingModel = mock(EmbeddingModel.class);
+		ArgumentCaptor<RowMapper<Document>> rowMapperCaptor = ArgumentCaptor.forClass(RowMapper.class);
+		when(jdbcTemplate.query(anyString(), rowMapperCaptor.capture(), any(), any(), any(), any()))
+			.thenReturn(List.of());
+
+		var store = PgVectorStore.builder(jdbcTemplate, embeddingModel).build();
+		store.doSimilaritySearch(SearchRequest.builder().query("hello").topK(5).similarityThresholdAll().build());
+
+		var nullObjectRs = mock(ResultSet.class);
+		when(nullObjectRs.getString(1)).thenReturn("doc-1");
+		when(nullObjectRs.getString(2)).thenReturn("hello");
+		when(nullObjectRs.getObject(3, PGobject.class)).thenReturn(null);
+		when(nullObjectRs.getFloat(4)).thenReturn(0.25f);
+
+		Document docFromNullObj = rowMapperCaptor.getValue().mapRow(nullObjectRs, 0);
+		assertThat(docFromNullObj.getMetadata()).containsEntry(DocumentMetadata.DISTANCE.value(), 0.25f);
+
+		var emptyPgObject = new PGobject();
+		emptyPgObject.setType("json");
+		emptyPgObject.setValue(null);
+		var nullValueRs = mock(ResultSet.class);
+		when(nullValueRs.getString(1)).thenReturn("doc-2");
+		when(nullValueRs.getString(2)).thenReturn("world");
+		when(nullValueRs.getObject(3, PGobject.class)).thenReturn(emptyPgObject);
+		when(nullValueRs.getFloat(4)).thenReturn(0.5f);
+
+		Document docFromNullVal = rowMapperCaptor.getValue().mapRow(nullValueRs, 0);
+		assertThat(docFromNullVal.getMetadata()).containsEntry(DocumentMetadata.DISTANCE.value(), 0.5f);
 	}
 
 	@ParameterizedTest(name = "initializeSchema={0}")
